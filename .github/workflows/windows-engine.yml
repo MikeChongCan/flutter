@@ -10,14 +10,16 @@ env:
   FLUTTER_COMMIT: c197ca5199e9ee5661e865596c9c07294dfab51c
 jobs:
   check:
-    name: diagnose ${{ matrix.dll }}
+    name: check ${{ matrix.mode }} ${{ matrix.dll }}
     runs-on: windows-2022
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        mode: [release]
-        dll: [ours, official]
+        mode: [release, profile, debug]
+        dll: [ours]
+        include:
+          - {mode: release, dll: official}
     env:
       MODE: ${{ matrix.mode }}
       DLL: ${{ matrix.dll }}
@@ -47,7 +49,9 @@ jobs:
           C:\flutter\bin\flutter.bat precache --windows
 
       - name: Compare exports and start the counter app
-        run: .github\windows-engine\check.ps1 -Flutter C:\flutter -Ours "$pwd\ours" -Mode $env:MODE -Out "$pwd\result"
+        run: |
+          $dll = if ($env:DLL -eq 'official') { 'C:\flutter\bin\cache\artifacts\engine\windows-x64-release' } else { "$pwd\ours" }
+          .github\windows-engine\check.ps1 -Flutter C:\flutter -Ours $dll -Mode $env:MODE -Out "$pwd\result"
 
       - name: Upload check result
         if: always()
