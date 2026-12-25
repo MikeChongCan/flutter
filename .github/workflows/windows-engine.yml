@@ -1,163 +1,16 @@
-# Builds flutter_windows.dll (x64) from this branch and compares it with the official one.
-# A tag like windows-3.47.9-p1 builds nothing: it publishes the files that a branch run of the same
-# commit has built and tested. So the released files are the tested files, byte for byte.
-name: windows-engine
-
+name: Windows engine check only
 on:
   push:
-    branches:
-      - 'windows-3.47.9-*'
-      - 'wip/windows-*'
-    tags:
-      - 'windows-3.47.9-p[0-9]+'
-
+    branches: [wip/windows-check]
 permissions:
   contents: read
-
-concurrency:
-  group: windows-engine-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type == 'branch' }}
-
-defaults:
-  run:
-    shell: pwsh
-
+  actions: read
 env:
   FLUTTER_VERSION: 3.47.9
   FLUTTER_COMMIT: c197ca5199e9ee5661e865596c9c07294dfab51c
-
 jobs:
-  build:
-    name: build ${{ matrix.mode }}
-    if: github.ref_type == 'branch'
-    # The engine asks for Windows SDK 10.0.22621, which this image has.
-    runs-on: windows-2022
-    timeout-minutes: 355
-    strategy:
-      fail-fast: false
-      matrix:
-        mode: [release, profile, debug]
-    env:
-      DEPOT_TOOLS_COMMIT: f16280dcfa3b87960a46ddd57f019f0f6a66c683
-      DEPOT_TOOLS_UPDATE: 0
-      DEPOT_TOOLS_WIN_TOOLCHAIN: 0
-      DEPOT_TOOLS_METRICS: 0
-      GYP_MSVS_VERSION: 2022
-      MODE: ${{ matrix.mode }}
-    steps:
-      - name: Runner facts
-        run: |
-          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
-          "Cores: $env:NUMBER_OF_PROCESSORS"
-
-      - name: Check out this commit
-        run: |
-          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
-          git config --global core.autocrlf false
-          git config --global core.longpaths true
-          git init -q C:\e
-          git -C C:\e remote add origin "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY.git"
-          git -C C:\e fetch -q --depth 1 origin $env:GITHUB_SHA
-          git -C C:\e checkout -q --detach FETCH_HEAD
-
-      - name: Install depot_tools
-        run: |
-          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
-          git init -q C:\depot_tools
-          git -C C:\depot_tools fetch -q --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git $env:DEPOT_TOOLS_COMMIT
-          git -C C:\depot_tools checkout -q --detach FETCH_HEAD
-          & C:\depot_tools\bootstrap\win_tools.bat
-          'C:\depot_tools' | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-
-      - name: Sync engine dependencies
-        working-directory: C:\e
-        run: |
-          $ErrorActionPreference = 'Stop'
-          @'
-          solutions = [{
-            "name": ".",
-            "url": "https://github.com/flutter/flutter.git",
-            "deps_file": "DEPS",
-            "managed": False,
-            "custom_deps": {},
-            "custom_vars": {
-              "download_android_deps": False,
-              "download_jdk": False,
-              "download_esbuild": False,
-            },
-          }]
-          target_os = ["win"]
-          target_os_only = True
-          '@ | Out-File -Encoding ascii .gclient
-          foreach ($try in 1..3) {
-            gclient sync --no-history --nohooks
-            if ($LASTEXITCODE -eq 0) { break }
-            if ($try -eq 3) { throw 'gclient sync failed three times' }
-            Start-Sleep -Seconds (60 * $try)
-          }
-          gclient runhooks
-          if ($LASTEXITCODE -ne 0) { throw 'gclient runhooks failed' }
-          Get-PSDrive C | Format-Table Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
-
-      - name: Generate build files
-        working-directory: C:\e\engine\src
-        run: |
-          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
-          # Same flags as the official build (ci/builders/windows_host_engine.json), without remote execution.
-          python3 flutter\tools\gn --target-dir "ci/host_$env:MODE" --runtime-mode $env:MODE --no-lto --no-goma
-
-      - name: Build flutter_windows.dll
-        working-directory: C:\e\engine\src
-        run: |
-          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
-          $t = Get-Date
-          ..\..\third_party\ninja\ninja.exe -C "out\ci\host_$env:MODE" flutter/shell/platform/windows:flutter_windows flutter/shell/platform/windows:publish_headers_windows
-          "- $env:MODE DLL build: $([math]::Round(((Get-Date) - $t).TotalMinutes)) minutes, $([math]::Round((Get-PSDrive C).Free/1GB)) GB free after it" | Out-File -Append $env:GITHUB_STEP_SUMMARY
-
-      - name: Collect files
-        working-directory: C:\e
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $out = "engine\src\out\ci\host_$env:MODE"
-          $dst = New-Item -ItemType Directory C:\package
-          'flutter_windows.dll', 'flutter_windows.dll.lib', 'flutter_windows.dll.exp', 'flutter_windows.dll.pdb',
-          'flutter_export.h', 'flutter_messenger.h', 'flutter_plugin_registrar.h', 'flutter_texture_registrar.h', 'flutter_windows.h' |
-            ForEach-Object { Copy-Item "$out\$_" $dst }
-          Copy-Item LICENSE "$dst\LICENSE"
-          Copy-Item engine\src\flutter\sky\packages\sky_engine\LICENSE "$dst\LICENSE.third_party"
-          Get-ChildItem $dst | Get-FileHash | Format-Table Hash, Path
-          "- $env:MODE flutter_windows.dll SHA-256: $((Get-FileHash "$dst\flutter_windows.dll").Hash.ToLower())" | Out-File -Append $env:GITHUB_STEP_SUMMARY
-
-      - name: Upload files
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-x64-${{ matrix.mode }}
-          path: C:\package
-          if-no-files-found: error
-
-      - name: Accessibility bridge tests (common)
-        working-directory: C:\e\engine\src
-        run: |
-          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
-          $out = "out\ci\host_$env:MODE"
-          ..\..\third_party\ninja\ninja.exe -C $out flutter/shell/platform/common:common_cpp_unittests
-          & "$out\common_cpp_unittests.exe" --gtest_filter='*Accessibility*:*FlutterPlatformNodeDelegate*' --gtest_output=xml:C:\common.xml
-          if ([int]([xml](Get-Content C:\common.xml)).testsuites.tests -lt 1) { throw 'No test ran' }
-
-      # The Windows test program needs Dart fixtures that only the debug build can run without extra AOT steps.
-      - name: Accessibility bridge tests (Windows)
-        if: matrix.mode == 'debug'
-        working-directory: C:\e\engine\src
-        run: |
-          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
-          $out = "out\ci\host_$env:MODE"
-          ..\..\third_party\ninja\ninja.exe -C $out flutter/shell/platform/windows:flutter_windows_unittests
-          & "$out\flutter_windows_unittests.exe" --gtest_filter='*Accessibility*' --gtest_output=xml:C:\windows.xml
-          if ([int]([xml](Get-Content C:\windows.xml)).testsuites.tests -lt 1) { throw 'No test ran' }
-
   check:
     name: check ${{ matrix.mode }}
-    needs: build
     runs-on: windows-2022
     timeout-minutes: 45
     strategy:
@@ -180,6 +33,8 @@ jobs:
         with:
           name: windows-x64-${{ matrix.mode }}
           path: ours
+          run-id: 51695994344
+          github-token: ${{ github.token }}
 
       - name: Get the official SDK
         run: |
@@ -199,80 +54,3 @@ jobs:
           name: check-${{ matrix.mode }}
           path: result
 
-  release:
-    name: release
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      actions: read
-      contents: write
-      id-token: write
-      attestations: write
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Find the tested build of this commit
-        id: tested
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          # Exactly one: two builds of one commit are not byte-identical, and only one was tested by hand.
-          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/windows-engine.yml/runs?head_sha=$GITHUB_SHA&event=push&status=success" \
-            --jq "[.workflow_runs[] | select(.head_branch != \"$GITHUB_REF_NAME\")] | map(.id) | join(\" \")")
-          if ! [[ "$runs" =~ ^[0-9]+$ ]]; then
-            echo "Need exactly one successful branch run for $GITHUB_SHA, found: '$runs'" >&2
-            exit 1
-          fi
-          echo "run=$runs" >> "$GITHUB_OUTPUT"
-
-      - name: Download all builds
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: windows-x64-*
-          path: in
-          run-id: ${{ steps.tested.outputs.run }}
-          github-token: ${{ github.token }}
-
-      - name: Pack
-        run: |
-          set -euo pipefail
-          mkdir out
-          for mode in release profile debug; do
-            (cd "in/windows-x64-$mode" && zip -q -X -9 "$GITHUB_WORKSPACE/out/windows-x64-$mode.zip" -- *)
-          done
-          # Single files too: patched_engine.cmake downloads only the DLLs.
-          cp in/windows-x64-release/flutter_windows.dll{,.lib,.pdb} out/
-          cp in/windows-x64-profile/flutter_windows.dll out/flutter_windows.profile.dll
-          cp in/windows-x64-debug/flutter_windows.dll out/flutter_windows.debug.dll
-          (cd out && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
-
-      - name: Attest
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: out/*
-
-      - name: Publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TESTED_RUN: ${{ steps.tested.outputs.run }}
-        run: |
-          set -euo pipefail
-          cat > notes.md <<NOTES
-          Flutter for Windows x64 engine library, built from Flutter $FLUTTER_VERSION plus the patches in this tag.
-          This is not an official Flutter release. The README of the tag lists the patches and how to use the files.
-
-          Built and tested in this run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$TESTED_RUN
-
-          Check a file: \`sha256sum -c SHA256SUMS --ignore-missing\`
-          Check that it was published by this repository: \`gh attestation verify windows-x64-release.zip --repo $GITHUB_REPOSITORY\`
-          NOTES
-          # The tag must still be the commit that this run built and tested.
-          if [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" != "$GITHUB_SHA" ]; then
-            echo 'The tag moved after this run started' >&2
-            exit 1
-          fi
-          gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$GITHUB_REF_NAME" --notes-file notes.md --latest=false
