@@ -71,20 +71,68 @@ $process = Start-Process "$folder\counter.exe" -PassThru
 $deadline = (Get-Date).AddSeconds(90)
 while (-not (Test-Path $env:COUNTER_MARKER) -and -not $process.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep 1 }
 
-# Read the app through UI Automation, like a screen reader. That starts the accessibility bridge in
-# the engine. The count must then go up, so later updates pass through the bridge too.
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+# Read the app through MSAA, like a screen reader. UI Automation is off in Flutter's Windows engine.
+# The first request starts the accessibility bridge. The count must then go up, so later updates
+# pass through the bridge too.
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+// Only the first methods of IAccessible, in the order of oleacc.h.
+[ComImport, Guid("618736e0-3c3d-11cf-810c-00aa00389b71"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+public interface IAccessibleStart {
+  [PreserveSig] int GetParent([MarshalAs(UnmanagedType.IDispatch)] out object parent);
+  [PreserveSig] int GetChildCount(out int count);
+  [PreserveSig] int GetChild([MarshalAs(UnmanagedType.Struct)] object id, [MarshalAs(UnmanagedType.IDispatch)] out object child);
+  [PreserveSig] int GetName([MarshalAs(UnmanagedType.Struct)] object id, [MarshalAs(UnmanagedType.BStr)] out string name);
+}
+
+public static class Msaa {
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string className, string title);
+  [DllImport("oleacc.dll")]
+  static extern int AccessibleObjectFromWindow(IntPtr window, uint id, ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object result);
+  [DllImport("oleacc.dll")]
+  static extern int AccessibleChildren(IAccessibleStart parent, int start, int count,
+      [Out, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 2)] object[] children, out int obtained);
+
+  // The names of all nodes in the Flutter view of this window.
+  public static List<string> Names(IntPtr window) {
+    IntPtr view = FindWindowExW(window, IntPtr.Zero, "FLUTTERVIEW", null);
+    if (view == IntPtr.Zero) throw new Exception("No Flutter view in the window");
+    Guid iid = typeof(IAccessibleStart).GUID;
+    object root;
+    Marshal.ThrowExceptionForHR(AccessibleObjectFromWindow(view, 0xFFFFFFFC, ref iid, out root));  // OBJID_CLIENT
+    var names = new List<string>();
+    Read((IAccessibleStart)root, names, 0);
+    return names;
+  }
+
+  static void Read(IAccessibleStart node, List<string> names, int depth) {
+    string name;
+    if (node.GetName(0, out name) == 0 && !string.IsNullOrEmpty(name)) names.Add(name);
+    int count, obtained;
+    if (depth > 50 || node.GetChildCount(out count) != 0 || count <= 0) return;
+    var children = new object[count];
+    if (AccessibleChildren(node, 0, count, children, out obtained) < 0) return;
+    for (int i = 0; i < obtained; i++) {
+      if (children[i] is IAccessibleStart child) Read(child, names, depth + 1);
+    }
+  }
+}
+'@
+$names = @(); $readError = $null
 function Get-Count {
   $process.Refresh()
   if ($process.HasExited -or $process.MainWindowHandle -eq 0) { return }
-  $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
-  $all = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-  foreach ($element in $all) { if ($element.Current.Name -match '^Count (\d+)$') { return [int]$Matches[1] } }
+  $script:names = [Msaa]::Names($process.MainWindowHandle)
+  foreach ($name in $script:names) { if ($name -match '^Count (\d+)$') { return [int]$Matches[1] } }
 }
 $first = $null; $last = $null
 $deadline = (Get-Date).AddSeconds(60)
 while (-not $process.HasExited -and (Get-Date) -lt $deadline) {
-  try { $count = Get-Count } catch { $count = $null }  # An element can go away while we read it.
+  try { $count = Get-Count } catch { $count = $null; $readError = $_ }  # A node can go away while we read it.
   if ($null -ne $count) {
     if ($null -eq $first) { $first = $count }
     $last = $count
@@ -102,5 +150,5 @@ $bitmap.Save("$Out\screen.png")
 if ($process.HasExited) { throw "The app stopped with code $($process.ExitCode)" }
 $process.Kill()
 if (-not (Test-Path $env:COUNTER_MARKER)) { throw 'The app drew no frames in 90 seconds' }
-if ($null -eq $first -or $last -lt $first + 5) { throw "Accessibility updates did not arrive: first '$first', last '$last'" }
-"- ${Mode}: counter app ran: $(Get-Content $env:COUNTER_MARKER); UI Automation read counts $first to $last" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+if ($null -eq $first -or $last -lt $first + 5) { throw "Accessibility updates did not arrive: first '$first', last '$last', names '$($names -join ''', ''')', last error '$readError'" }
+"- ${Mode}: counter app ran: $(Get-Content $env:COUNTER_MARKER); MSAA read counts $first to $last" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
