@@ -10,15 +10,17 @@ env:
   FLUTTER_COMMIT: c197ca5199e9ee5661e865596c9c07294dfab51c
 jobs:
   check:
-    name: check ${{ matrix.mode }}
+    name: diagnose ${{ matrix.dll }}
     runs-on: windows-2022
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        mode: [release, profile, debug]
+        mode: [release]
+        dll: [ours, official]
     env:
       MODE: ${{ matrix.mode }}
+      DLL: ${{ matrix.dll }}
     steps:
       - name: Check out the test files
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,6 +53,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: check-${{ matrix.mode }}
+          name: check-${{ matrix.mode }}-${{ matrix.dll }}
           path: result
 

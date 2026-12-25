@@ -34,6 +34,7 @@ if ($difference) { $difference | Format-Table | Out-String | Write-Host; throw '
 "- ${Mode}: $($built.Count) exports, same as official; size $((Get-Item "$Ours\flutter_windows.dll").Length) bytes, official $((Get-Item "$cache\flutter_windows.dll").Length)" |
   Tee-Object -Append $env:GITHUB_STEP_SUMMARY
 
+if ($env:DLL -eq "official") { $Ours = $cache }
 $hash = (Get-FileHash "$Ours\flutter_windows.dll").Hash
 
 # Give the app our DLL the way a real app gets it, but from a local folder. Only this mode is
@@ -74,24 +75,30 @@ while (-not (Test-Path $env:COUNTER_MARKER) -and -not $process.HasExited -and (G
 # Read the app through UI Automation, like a screen reader. That starts the accessibility bridge in
 # the engine. The count must then go up, so later updates pass through the bridge too.
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-function Get-Count {
-  $process.Refresh()
-  if ($process.HasExited -or $process.MainWindowHandle -eq 0) { return }
-  $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
-  $all = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-  foreach ($element in $all) { if ($element.Current.Name -match '^Count (\d+)$') { return [int]$Matches[1] } }
+
+$process.Refresh()
+"DLL $env:DLL; pwsh $($PSVersionTable.PSVersion); window $($process.MainWindowHandle) '$($process.MainWindowTitle)'"
+Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern System.IntPtr FindWindowExW(System.IntPtr p, System.IntPtr a, string c, string n); [DllImport("user32.dll")] public static extern System.IntPtr SendMessageW(System.IntPtr h, uint m, System.IntPtr w, System.IntPtr l);'
+$view = [W.U]::FindWindowExW($process.MainWindowHandle, [IntPtr]::Zero, 'FLUTTERVIEW', $null)
+"view window $view"
+$T = [System.Windows.Automation.Condition]::TrueCondition
+function Show($name, $handle) {
+  try {
+    $e = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+    "[$name] root '$($e.Current.Name)' class '$($e.Current.ClassName)' framework '$($e.Current.FrameworkId)'"
+    foreach ($x in $e.FindAll([System.Windows.Automation.TreeScope]::Descendants, $T)) {
+      try { "[$name]   $($x.Current.ControlType.ProgrammaticName) name '$($x.Current.Name)' class '$($x.Current.ClassName)'" } catch { "[$name]   element error: $_" }
+    }
+    $w = [System.Windows.Automation.TreeWalker]::RawViewWalker; $c = $w.GetFirstChild($e); $n = 0
+    while ($c -and $n -lt 20) { "[$name] raw child '$($c.Current.Name)' $($c.Current.ClassName)"; $c = $w.GetNextSibling($c); $n++ }
+  } catch { "[$name] error: $($_.Exception.GetType().FullName) $($_.Exception.Message)" }
 }
-$first = $null; $last = $null
-$deadline = (Get-Date).AddSeconds(60)
-while (-not $process.HasExited -and (Get-Date) -lt $deadline) {
-  try { $count = Get-Count } catch { $count = $null }  # An element can go away while we read it.
-  if ($null -ne $count) {
-    if ($null -eq $first) { $first = $count }
-    $last = $count
-    if ($last -ge $first + 5) { break }
-  }
-  Start-Sleep -Milliseconds 500
-}
+foreach ($round in 1, 2, 3) { "--- round $round"; Show main $process.MainWindowHandle; Show view $view; Start-Sleep 3 }
+"MSAA answer: $([W.U]::SendMessageW($view, 0x3D, [IntPtr]::Zero, [IntPtr]-4))"
+Start-Sleep 2
+foreach ($round in 4, 5) { "--- round $round, after an MSAA request"; Show main $process.MainWindowHandle; Show view $view; Start-Sleep 2 }
+if ($process.HasExited) { "app stopped: $($process.ExitCode)" }
+$process.Kill(); exit 0
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
