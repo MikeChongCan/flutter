@@ -155,6 +155,20 @@ jobs:
           & "$out\flutter_windows_unittests.exe" --gtest_filter='*Accessibility*' --gtest_output=xml:C:\windows.xml
           if ([int]([xml](Get-Content C:\windows.xml)).testsuites.tests -lt 1) { throw 'No test ran' }
 
+      # New here, so a failure is only a warning: a failed build job would also skip the checks of the other modes.
+      - name: Semantics tests of the view (Windows)
+        if: matrix.mode == 'debug'
+        timeout-minutes: 10
+        continue-on-error: true
+        working-directory: C:\e\engine\src
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          & "out\ci\host_$env:MODE\flutter_windows_unittests.exe" --gtest_filter='FlutterWindowsViewTest.*Semantics*:FlutterWindowsViewTest.*State:FlutterWindowsViewTest.TooltipNodeData'
+          $result = if ($LASTEXITCODE -eq 0) { 'passed' } else { "FAILED with code $LASTEXITCODE" }
+          "- debug: semantics tests of the view $result" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          if ($LASTEXITCODE -ne 0) { Write-Output "::warning::Semantics tests of the view $result" }
+          exit 0
+
   check:
     name: check ${{ matrix.mode }}
     needs: build
