@@ -4,9 +4,12 @@
 
 #include "accessibility_bridge.h"
 
+#include <algorithm>
+
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+#include "flutter/third_party/accessibility/ax/ax_action_data.h"
 #include "flutter/third_party/accessibility/ax/ax_tree_manager_map.h"
 #include "test_accessibility_bridge.h"
 
@@ -14,7 +17,6 @@ namespace flutter {
 namespace testing {
 
 using ::testing::Contains;
-using ::testing::HasSubstr;
 
 FlutterSemanticsFlags kEmptyFlags = FlutterSemanticsFlags{};
 
@@ -417,7 +419,10 @@ TEST(AccessibilityBridgeTest, IgnoresNodeWithoutParentWhenCheckingReparenting) {
   bridge->AddFlutterSemanticsNodeUpdate(child);
   bridge->CommitUpdates();
 
-  EXPECT_THAT(bridge->GetTree()->error(), HasSubstr("reparented"));
+  EXPECT_EQ(bridge->GetRootAsAXNode()->id(), 0);
+  auto child_delegate = bridge->GetFlutterPlatformNodeDelegateFromID(1).lock();
+  ASSERT_TRUE(child_delegate);
+  EXPECT_EQ(child_delegate->GetChildCount(), 0);
 }
 
 // Verify that multiple nodes can be moved to new parents.
@@ -731,8 +736,11 @@ TEST(AccessibilityBridgeTest, AppliesUpdatesAfterRejectedUpdate) {
   node1.child_count = invalid_children.size();
   node1.children_in_traversal_order = invalid_children.data();
   bridge->AddFlutterSemanticsNodeUpdate(node1);
+  const ui::AXTree* rejecting_tree = bridge->GetTree();
   bridge->CommitUpdates();
-  ASSERT_FALSE(bridge->GetTree()->error().empty());
+  EXPECT_NE(bridge->GetTree(), rejecting_tree);
+  EXPECT_TRUE(bridge->GetFlutterPlatformNodeDelegateFromID(2).lock());
+  EXPECT_TRUE(bridge->GetFlutterPlatformNodeDelegateFromID(99).expired());
 
   // Move node 2 under node 1.
   std::vector<int32_t> new_root_children{1};
@@ -754,6 +762,351 @@ TEST(AccessibilityBridgeTest, AppliesUpdatesAfterRejectedUpdate) {
   EXPECT_EQ(node1_delegate->GetData().child_ids, std::vector<int32_t>({2}));
   EXPECT_TRUE(bridge->GetFlutterPlatformNodeDelegateFromID(2).lock());
   EXPECT_FALSE(bridge->accessibility_events.empty());
+}
+
+TEST(AccessibilityBridgeTest, FirstUpdateWithNodeWithoutParent) {
+  std::shared_ptr<TestAccessibilityBridge> bridge =
+      std::make_shared<TestAccessibilityBridge>();
+
+  // No node has node 9 as a child.
+  std::vector<int32_t> root_children{1};
+  std::vector<int32_t> node1_children{2};
+  bridge->AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(9, "node 9"));
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(0, "root", &root_children));
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(1, "node 1", &node1_children));
+  bridge->AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(2, "node 2"));
+  bridge->CommitUpdates();
+
+  EXPECT_EQ(bridge->GetRootAsAXNode()->id(), 0);
+  EXPECT_TRUE(bridge->GetFlutterPlatformNodeDelegateFromID(2).lock());
+  EXPECT_TRUE(bridge->GetFlutterPlatformNodeDelegateFromID(9).expired());
+
+  // The tree accepts updates of single nodes again.
+  const ui::AXTree* tree = bridge->GetTree();
+  bridge->accessibility_events.clear();
+  bridge->AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(2, "new name"));
+  bridge->CommitUpdates();
+  EXPECT_THAT(bridge->accessibility_events,
+              Contains(ui::AXEventGenerator::Event::NAME_CHANGED));
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(1, "node 1", &node1_children));
+  bridge->CommitUpdates();
+  EXPECT_EQ(bridge->GetTree(), tree);
+  auto node2 = bridge->GetFlutterPlatformNodeDelegateFromID(2).lock();
+  ASSERT_TRUE(node2);
+  EXPECT_EQ(node2->GetName(), "new name");
+}
+
+// An open menu is a traversal child of its button. If the button gets a new
+// semantics node, the framework sends neither the menu nor the old button.
+TEST(AccessibilityBridgeTest, MovedNodeIsNotInUpdate) {
+  std::shared_ptr<TestAccessibilityBridge> bridge =
+      std::make_shared<TestAccessibilityBridge>();
+
+  std::vector<int32_t> root_children{1};
+  std::vector<int32_t> menu{3};
+  std::vector<int32_t> menu_items{4, 5};
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(0, "root", &root_children));
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(1, "old button", &menu));
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(3, "menu", &menu_items));
+  bridge->AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(4, "item 1"));
+  bridge->AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(5, "item 2"));
+  bridge->CommitUpdates();
+
+  std::vector<int32_t> new_root_children{2};
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(0, "root", &new_root_children));
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(2, "new button", &menu));
+  bridge->CommitUpdates();
+
+  EXPECT_TRUE(bridge->GetFlutterPlatformNodeDelegateFromID(1).expired());
+  auto button = bridge->GetFlutterPlatformNodeDelegateFromID(2).lock();
+  ASSERT_TRUE(button);
+  EXPECT_EQ(button->GetData().child_ids, menu);
+  auto item = bridge->GetFlutterPlatformNodeDelegateFromID(5).lock();
+  ASSERT_TRUE(item);
+  EXPECT_EQ(item->GetName(), "item 2");
+}
+
+TEST(AccessibilityBridgeTest, OldParentOfMovedNodeIsNotInUpdate) {
+  std::shared_ptr<TestAccessibilityBridge> bridge =
+      std::make_shared<TestAccessibilityBridge>();
+
+  std::vector<int32_t> root_children{1, 2};
+  std::vector<int32_t> moved{3};
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(0, "root", &root_children));
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(1, "node 1", &moved));
+  bridge->AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(2, "node 2"));
+  bridge->AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(3, "node 3"));
+  bridge->CommitUpdates();
+
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(2, "node 2", &moved));
+  bridge->CommitUpdates();
+
+  auto node1 = bridge->GetFlutterPlatformNodeDelegateFromID(1).lock();
+  auto node2 = bridge->GetFlutterPlatformNodeDelegateFromID(2).lock();
+  ASSERT_TRUE(node1);
+  ASSERT_TRUE(node2);
+  EXPECT_EQ(node1->GetChildCount(), 0);
+  EXPECT_EQ(node2->GetData().child_ids, moved);
+  auto node3 = bridge->GetFlutterPlatformNodeDelegateFromID(3).lock();
+  ASSERT_TRUE(node3);
+  EXPECT_EQ(node3->GetName(), "node 3");
+
+  // Remove node 3. Another rebuild does not bring it back under node 1.
+  bridge->AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(2, "node 2"));
+  bridge->AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(9, "node 9"));
+  bridge->CommitUpdates();
+  EXPECT_TRUE(bridge->GetFlutterPlatformNodeDelegateFromID(3).expired());
+}
+
+// The button of an open menu can leave the tree and come back. The framework
+// does not send the menu again.
+TEST(AccessibilityBridgeTest, NodeComesBackWithoutUpdate) {
+  std::shared_ptr<TestAccessibilityBridge> bridge =
+      std::make_shared<TestAccessibilityBridge>();
+
+  std::vector<int32_t> root_children{1};
+  std::vector<int32_t> menu{2};
+  FlutterSemanticsNode2 root = CreateSemanticsNode(0, "root", &root_children);
+  FlutterSemanticsNode2 button = CreateSemanticsNode(1, "button", &menu);
+  bridge->AddFlutterSemanticsNodeUpdate(root);
+  bridge->AddFlutterSemanticsNodeUpdate(button);
+  bridge->AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(2, "menu"));
+  bridge->CommitUpdates();
+  bridge->AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(0, "root"));
+  bridge->CommitUpdates();
+  EXPECT_TRUE(bridge->GetFlutterPlatformNodeDelegateFromID(2).expired());
+
+  bridge->AddFlutterSemanticsNodeUpdate(root);
+  bridge->AddFlutterSemanticsNodeUpdate(button);
+  bridge->CommitUpdates();
+  auto menu_delegate = bridge->GetFlutterPlatformNodeDelegateFromID(2).lock();
+  ASSERT_TRUE(menu_delegate);
+  EXPECT_EQ(menu_delegate->GetName(), "menu");
+}
+
+// A node without a parent makes ui::AXTree reject an update.
+void AddRejectedNode(TestAccessibilityBridge& bridge) {
+  bridge.AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(99, "no parent"));
+}
+
+TEST(AccessibilityBridgeTest, RebuildKeepsFocusAndSelection) {
+  std::shared_ptr<TestAccessibilityBridge> bridge =
+      std::make_shared<TestAccessibilityBridge>();
+
+  FlutterSemanticsFlags focused_flags{
+      .is_focused = FlutterTristate::kFlutterTristateTrue,
+      .is_text_field = true,
+  };
+  FlutterSemanticsFlags unfocused_flags{
+      .is_focused = FlutterTristate::kFlutterTristateFalse,
+      .is_text_field = true,
+  };
+  std::vector<int32_t> root_children{1, 2};
+  FlutterSemanticsNode2 field1 = CreateSemanticsNode(1, "field 1");
+  field1.flags2 = &focused_flags;
+  field1.text_selection_base = 1;
+  field1.text_selection_extent = 3;
+  FlutterSemanticsNode2 field2 = CreateSemanticsNode(2, "field 2");
+  field2.flags2 = &unfocused_flags;
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(0, "root", &root_children));
+  bridge->AddFlutterSemanticsNodeUpdate(field1);
+  bridge->AddFlutterSemanticsNodeUpdate(field2);
+  bridge->CommitUpdates();
+  ASSERT_EQ(bridge->GetAXTreeData().focus_id, 1);
+  ASSERT_EQ(bridge->GetAXTreeData().sel_focus_object_id, 1);
+
+  // The focus stays. The new element of the node is announced.
+  bridge->accessibility_events.clear();
+  AddRejectedNode(*bridge);
+  bridge->CommitUpdates();
+  EXPECT_EQ(bridge->GetAXTreeData().focus_id, 1);
+  EXPECT_EQ(bridge->GetAXTreeData().sel_anchor_object_id, 1);
+  EXPECT_EQ(bridge->GetAXTreeData().sel_anchor_offset, 1);
+  EXPECT_EQ(bridge->GetAXTreeData().sel_focus_offset, 3);
+  EXPECT_THAT(bridge->accessibility_events,
+              Contains(ui::AXEventGenerator::Event::FOCUS_CHANGED));
+
+  // The focus moves in the rejected update.
+  field1.flags2 = &unfocused_flags;
+  field2.flags2 = &focused_flags;
+  field2.text_selection_base = 4;
+  field2.text_selection_extent = 4;
+  bridge->accessibility_events.clear();
+  bridge->AddFlutterSemanticsNodeUpdate(field1);
+  bridge->AddFlutterSemanticsNodeUpdate(field2);
+  AddRejectedNode(*bridge);
+  bridge->CommitUpdates();
+  EXPECT_EQ(bridge->GetAXTreeData().focus_id, 2);
+  EXPECT_EQ(bridge->GetAXTreeData().sel_focus_object_id, 2);
+  EXPECT_EQ(bridge->GetAXTreeData().sel_focus_offset, 4);
+  EXPECT_THAT(bridge->accessibility_events,
+              Contains(ui::AXEventGenerator::Event::FOCUS_CHANGED));
+  EXPECT_THAT(
+      bridge->accessibility_events,
+      Contains(ui::AXEventGenerator::Event::DOCUMENT_SELECTION_CHANGED));
+
+  // The focused node leaves in the rejected update.
+  ui::AXActionData focus;
+  focus.action = ax::mojom::Action::kFocus;
+  bridge->GetFlutterPlatformNodeDelegateFromID(2)
+      .lock()
+      ->AccessibilityPerformAction(focus);
+  std::vector<int32_t> one_child{1};
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(0, "root", &one_child));
+  AddRejectedNode(*bridge);
+  bridge->CommitUpdates();
+  EXPECT_EQ(bridge->GetAXTreeData().focus_id, ui::AXNode::kInvalidAXID);
+  EXPECT_EQ(bridge->GetAXTreeData().sel_focus_object_id,
+            ui::AXNode::kInvalidAXID);
+
+  // A new node with the same ID does not get the focus of the old node.
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(0, "root", &root_children));
+  bridge->AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(2, "new node"));
+  bridge->CommitUpdates();
+  bridge->performed_actions.clear();
+  bridge->GetFlutterPlatformNodeDelegateFromID(1)
+      .lock()
+      ->AccessibilityPerformAction(focus);
+  EXPECT_EQ(bridge->performed_actions,
+            std::vector<FlutterSemanticsAction>(
+                {kFlutterSemanticsActionDidGainAccessibilityFocus}));
+}
+
+TEST(AccessibilityBridgeTest, RebuildKeepsRootId) {
+  std::shared_ptr<TestAccessibilityBridge> bridge =
+      std::make_shared<TestAccessibilityBridge>();
+
+  std::vector<int32_t> children{456};
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(123, "root", &children));
+  bridge->AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(456, "child"));
+  bridge->CommitUpdates();
+  AddRejectedNode(*bridge);
+  bridge->CommitUpdates();
+
+  EXPECT_EQ(bridge->GetRootAsAXNode()->id(), 123);
+  EXPECT_TRUE(bridge->GetFlutterPlatformNodeDelegateFromID(456).lock());
+}
+
+TEST(AccessibilityBridgeTest, NodeWithoutParentDoesNotTakeChildren) {
+  std::shared_ptr<TestAccessibilityBridge> bridge =
+      std::make_shared<TestAccessibilityBridge>();
+
+  std::vector<int32_t> children{1};
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(0, "root", &children));
+  bridge->AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(1, "child"));
+  bridge->CommitUpdates();
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(99, "no parent", &children));
+  bridge->CommitUpdates();
+
+  auto root = bridge->GetFlutterPlatformNodeDelegateFromID(0).lock();
+  ASSERT_TRUE(root);
+  EXPECT_EQ(root->GetData().child_ids, children);
+  EXPECT_TRUE(bridge->GetFlutterPlatformNodeDelegateFromID(1).lock());
+}
+
+TEST(AccessibilityBridgeTest, TwoParentsInOneUpdate) {
+  std::shared_ptr<TestAccessibilityBridge> bridge =
+      std::make_shared<TestAccessibilityBridge>();
+
+  std::vector<int32_t> root_children{1, 2};
+  std::vector<int32_t> child{3};
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(0, "root", &root_children));
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(1, "node 1", &child));
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(2, "node 2", &child));
+  bridge->AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(3, "node 3"));
+  bridge->CommitUpdates();
+
+  // One of them has node 3. If that one drops it, node 3 is gone, also after
+  // another rebuild.
+  auto node3 = bridge->GetFlutterPlatformNodeDelegateFromID(3).lock();
+  ASSERT_TRUE(node3);
+  const int32_t parent_id = node3->GetAXNode()->parent()->id();
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(parent_id, "parent"));
+  AddRejectedNode(*bridge);
+  bridge->CommitUpdates();
+  EXPECT_TRUE(bridge->GetFlutterPlatformNodeDelegateFromID(3).expired());
+}
+
+TEST(AccessibilityBridgeTest, IgnoresInvalidChildId) {
+  std::shared_ptr<TestAccessibilityBridge> bridge =
+      std::make_shared<TestAccessibilityBridge>();
+
+  std::vector<int32_t> children{ui::AXNode::kInvalidAXID, 1};
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(0, "root", &children));
+  bridge->AddFlutterSemanticsNodeUpdate(
+      CreateSemanticsNode(ui::AXNode::kInvalidAXID, "invalid"));
+  bridge->AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(1, "child"));
+  bridge->CommitUpdates();
+
+  EXPECT_EQ(bridge->GetRootAsAXNode()->id(), 0);
+  EXPECT_TRUE(bridge->GetFlutterPlatformNodeDelegateFromID(1).lock());
+}
+
+// The order of the updates must not decide if the child stays in the tree.
+TEST(AccessibilityBridgeTest, TwoParentsInOneUpdateKeepTheChild) {
+  std::vector<int32_t> order{0, 1, 2};
+  do {
+    std::shared_ptr<TestAccessibilityBridge> bridge =
+        std::make_shared<TestAccessibilityBridge>();
+
+    std::vector<int32_t> root_children{1, 2};
+    std::vector<int32_t> shared{3};
+    std::vector<FlutterSemanticsNode2> nodes{
+        CreateSemanticsNode(0, "root", &root_children),
+        CreateSemanticsNode(1, "node 1", &shared),
+        CreateSemanticsNode(2, "node 2", &shared),
+    };
+    bridge->AddFlutterSemanticsNodeUpdate(nodes[0]);
+    bridge->AddFlutterSemanticsNodeUpdate(nodes[1]);
+    bridge->AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(2, "node 2"));
+    bridge->AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(3, "node 3"));
+    bridge->CommitUpdates();
+
+    for (int32_t id : order) {
+      bridge->AddFlutterSemanticsNodeUpdate(nodes[id]);
+    }
+    bridge->CommitUpdates();
+
+    auto node1 = bridge->GetFlutterPlatformNodeDelegateFromID(1).lock();
+    auto node2 = bridge->GetFlutterPlatformNodeDelegateFromID(2).lock();
+    auto node3 = bridge->GetFlutterPlatformNodeDelegateFromID(3).lock();
+    ASSERT_TRUE(node1);
+    ASSERT_TRUE(node2);
+    ASSERT_TRUE(node3);
+    EXPECT_EQ(node3->GetName(), "node 3");
+    EXPECT_EQ(node1->GetChildCount() + node2->GetChildCount(), 1);
+
+    // Then only node 1 has the child.
+    bridge->AddFlutterSemanticsNodeUpdate(nodes[1]);
+    bridge->AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(2, "node 2"));
+    bridge->AddFlutterSemanticsNodeUpdate(CreateSemanticsNode(3, "node 3"));
+    bridge->CommitUpdates();
+    node1 = bridge->GetFlutterPlatformNodeDelegateFromID(1).lock();
+    ASSERT_TRUE(node1);
+    EXPECT_EQ(node1->GetData().child_ids, shared);
+  } while (std::next_permutation(order.begin(), order.end()));
 }
 
 TEST(AccessibilityBridgeTest, AXTreeManagerTest) {

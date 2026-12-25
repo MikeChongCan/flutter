@@ -201,9 +201,33 @@ class AccessibilityBridge
   std::unordered_map<int32_t, SemanticsNode> pending_semantics_node_updates_;
   std::unordered_map<int32_t, SemanticsCustomAction>
       pending_semantics_custom_action_updates_;
+
+  // The last data of each node and custom action that the framework sent, for
+  // RebuildTree. Nodes that left the tree stay here, because the framework can
+  // attach a node again without sending it. The framework uses 2^16 node IDs.
+  std::unordered_map<int32_t, SemanticsNode> semantics_nodes_;
+  // The parent of each child in semantics_nodes_.
+  std::unordered_map<int32_t, int32_t> semantics_parents_;
+  std::unordered_map<int32_t, SemanticsCustomAction> semantics_custom_actions_;
   AccessibilityNodeId last_focused_id_ = ui::AXNode::kInvalidAXID;
 
   void InitAXTree(const ui::AXTreeUpdate& initial_state);
+
+  // Saves the pending updates for RebuildTree.
+  void StorePendingUpdates();
+
+  // Applies the pending updates to the tree. Returns false if the tree rejects
+  // them. Then RebuildTree must follow: the tree is half updated, and it has
+  // deleted nodes without a call to OnNodeDeleted, so delegates can point to
+  // deleted nodes.
+  bool ApplyPendingUpdates();
+
+  // Builds a new tree from the last data of each node.
+  //
+  // This makes updates work that ui::AXTree rejects, for example if the
+  // framework moves a node without sending its children again, or sends a node
+  // that has no parent.
+  void RebuildTree(AccessibilityNodeId root_id);
 
   // Create an update that removes any nodes that will be reparented by
   // pending_semantics_updates_. Returns std::nullopt if none are reparented.

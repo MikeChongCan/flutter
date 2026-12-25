@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <unordered_set>
 #include <utility>
 
 #include "flutter/third_party/accessibility/ax/ax_tree_manager_map.h"
@@ -49,6 +50,65 @@ void AccessibilityBridge::AddFlutterSemanticsCustomActionUpdate(
 }
 
 void AccessibilityBridge::CommitUpdates() {
+  StorePendingUpdates();
+  // A rejected update can change the root.
+  const AccessibilityNodeId root_id = GetRootAsAXNode()->id();
+  if (!ApplyPendingUpdates()) {
+    FML_LOG(ERROR) << "Failed to update ui::AXTree, error: " << tree_->error();
+    RebuildTree(root_id);
+  }
+  pending_semantics_node_updates_.clear();
+  pending_semantics_custom_action_updates_.clear();
+
+  // Handles accessibility events as the result of the semantics update.
+  for (const auto& targeted_event : event_generator_) {
+    auto event_target =
+        GetFlutterPlatformNodeDelegateFromID(targeted_event.node->id());
+    if (event_target.expired()) {
+      continue;
+    }
+
+    OnAccessibilityEvent(targeted_event);
+  }
+  event_generator_.ClearEvents();
+}
+
+void AccessibilityBridge::StorePendingUpdates() {
+  for (const auto& [id, action] : pending_semantics_custom_action_updates_) {
+    semantics_custom_actions_[id] = action;
+  }
+  for (const auto& [id, node] : pending_semantics_node_updates_) {
+    semantics_nodes_[id] = node;
+    for (int32_t child_id : node.children_in_traversal_order) {
+      semantics_parents_.try_emplace(child_id, id);
+    }
+  }
+  // A node can move to a new parent without an update of its old parent.
+  std::unordered_set<int32_t> claimed;
+  for (const auto& [id, node] : pending_semantics_node_updates_) {
+    // A node without a parent is not in the tree, so it cannot take a child.
+    if (id != GetRootAsAXNode()->id() && semantics_parents_.count(id) == 0) {
+      continue;
+    }
+    for (int32_t child_id : node.children_in_traversal_order) {
+      int32_t& parent_id = semantics_parents_.at(child_id);
+      // If two nodes of one update have the same child, the first one keeps it.
+      const bool is_first = claimed.insert(child_id).second;
+      if (parent_id != id) {
+        std::vector<int32_t>& siblings =
+            semantics_nodes_.at(is_first ? parent_id : id)
+                .children_in_traversal_order;
+        siblings.erase(std::remove(siblings.begin(), siblings.end(), child_id),
+                       siblings.end());
+        if (is_first) {
+          parent_id = id;
+        }
+      }
+    }
+  }
+}
+
+bool AccessibilityBridge::ApplyPendingUpdates() {
   // AXTree cannot move a node in a single update.
   // This must be split across two updates:
   //
@@ -58,17 +118,9 @@ void AccessibilityBridge::CommitUpdates() {
   // First, start by removing nodes if necessary.
   std::optional<ui::AXTreeUpdate> remove_reparented =
       CreateRemoveReparentedNodesUpdate();
-  if (remove_reparented.has_value()) {
-    if (!tree_->Unserialize(remove_reparented.value())) {
-      FML_LOG(ERROR) << "Failed to update ui::AXTree, error: "
-                     << tree_->error();
-      // Drop the rejected update. Pending nodes left behind would make every
-      // later update fail as well.
-      pending_semantics_node_updates_.clear();
-      pending_semantics_custom_action_updates_.clear();
-      assert(false);
-      return;
-    }
+  if (remove_reparented.has_value() &&
+      !tree_->Unserialize(remove_reparented.value())) {
+    return false;
   }
 
   // Second, apply the pending node updates. This also moves reparented nodes to
@@ -87,10 +139,11 @@ void AccessibilityBridge::CommitUpdates() {
   while (!pending_semantics_node_updates_.empty()) {
     auto begin = pending_semantics_node_updates_.begin();
     SemanticsNode target = begin->second;
+    // Erase it first. Otherwise nodes that contain each other never end.
+    pending_semantics_node_updates_.erase(begin);
     std::vector<SemanticsNode> sub_tree_list;
     GetSubTreeList(target, sub_tree_list);
     results.push_back(sub_tree_list);
-    pending_semantics_node_updates_.erase(begin);
   }
 
   for (size_t i = results.size(); i > 0; i--) {
@@ -109,25 +162,64 @@ void AccessibilityBridge::CommitUpdates() {
   }
 
   // ui::AXTree never resets error(), so only the return value is per update.
-  bool success = tree_->Unserialize(update);
-  pending_semantics_node_updates_.clear();
-  pending_semantics_custom_action_updates_.clear();
+  return tree_->Unserialize(update);
+}
 
-  if (!success) {
-    FML_LOG(ERROR) << "Failed to update ui::AXTree, error: " << tree_->error();
-    return;
+void AccessibilityBridge::RebuildTree(AccessibilityNodeId root_id) {
+  // The events and the delegates point to nodes of the old tree.
+  event_generator_.ClearEvents();
+  event_generator_.ReleaseTree();
+  tree_->RemoveObserver(static_cast<ui::AXTreeObserver*>(this));
+  id_wrapper_map_.clear();
+
+  // The nodes set the focus and the selection again. So the new tree reports
+  // them, and they never point to a node that is gone.
+  ui::AXTreeUpdate update;
+  update.tree_data.tree_id = tree_->GetAXTreeID();
+  tree_ = std::make_unique<ui::AXTree>();
+  tree_->UpdateData(update.tree_data);
+  event_generator_.SetTree(tree_.get());
+  tree_->AddObserver(static_cast<ui::AXTreeObserver*>(this));
+
+  // Node 0 is always a root node. Before the first valid update, the tree does
+  // not know its root.
+  if (semantics_nodes_.count(0) != 0) {
+    root_id = 0;
   }
-  // Handles accessibility events as the result of the semantics update.
-  for (const auto& targeted_event : event_generator_) {
-    auto event_target =
-        GetFlutterPlatformNodeDelegateFromID(targeted_event.node->id());
-    if (event_target.expired()) {
-      continue;
+  if (semantics_nodes_.count(root_id) != 0) {
+    update.root_id = root_id;
+    pending_semantics_custom_action_updates_ = semantics_custom_actions_;
+
+    // ui::AXTree only accepts parents before their children, known children,
+    // and one parent for each node.
+    std::unordered_set<AccessibilityNodeId> visited{ui::AXNode::kInvalidAXID,
+                                                    root_id};
+    std::vector<AccessibilityNodeId> ids{root_id};
+    while (!ids.empty()) {
+      SemanticsNode node = semantics_nodes_.at(ids.back());
+      ids.pop_back();
+      std::vector<int32_t> children;
+      for (int32_t child_id : node.children_in_traversal_order) {
+        if (semantics_nodes_.count(child_id) != 0 &&
+            visited.insert(child_id).second) {
+          children.push_back(child_id);
+          ids.push_back(child_id);
+        }
+      }
+      node.children_in_traversal_order = std::move(children);
+      ConvertFlutterUpdate(node, update);
     }
 
-    OnAccessibilityEvent(targeted_event);
+    if (!tree_->Unserialize(update)) {
+      FML_LOG(ERROR) << "Failed to rebuild ui::AXTree, error: "
+                     << tree_->error();
+      FML_DCHECK(false);
+    }
   }
-  event_generator_.ClearEvents();
+
+  if (id_wrapper_map_.count(last_focused_id_) == 0) {
+    last_focused_id_ = ui::AXNode::kInvalidAXID;
+  }
 }
 
 std::weak_ptr<FlutterPlatformNodeDelegate>
@@ -230,10 +322,8 @@ AccessibilityBridge::CreateRemoveReparentedNodesUpdate() {
         continue;
       }
 
-      // This pending update moves the current child node.
-      // That new child must have a corresponding pending update.
-      assert(pending_semantics_node_updates_.find(child_id) !=
-             pending_semantics_node_updates_.end());
+      // This pending update moves the current child node. If the child has no
+      // pending update, ui::AXTree rejects the update.
 
       // Create an update to remove the child from its previous parent.
       int32_t parent_id = child->parent()->id();
@@ -244,7 +334,6 @@ AccessibilityBridge::CreateRemoveReparentedNodesUpdate() {
       ui::AXNodeData* parent = &updates[parent_id];
       auto iter = std::find(parent->child_ids.begin(), parent->child_ids.end(),
                             child_id);
-      FML_DCHECK(iter != parent->child_ids.end());
       if (iter != parent->child_ids.end()) {
         parent->child_ids.erase(iter);
       }
@@ -289,8 +378,8 @@ void AccessibilityBridge::GetSubTreeList(const SemanticsNode& target,
     auto iter = pending_semantics_node_updates_.find(child);
     if (iter != pending_semantics_node_updates_.end()) {
       SemanticsNode node = iter->second;
-      GetSubTreeList(node, result);
       pending_semantics_node_updates_.erase(iter);
+      GetSubTreeList(node, result);
     }
   }
 }

@@ -310,10 +310,10 @@ TEST(AccessibilityBridgeWindows, GetParentOnRootRetunsNullptr) {
   ASSERT_TRUE(node0_delegate->GetParent() == nullptr);
 }
 
-// A semantics update that lists a child the framework never sent is rejected
-// by the AXTree after it has already added a placeholder for that child, so
-// the placeholder has no platform node delegate. A UI Automation hit test that
-// reaches its parent must skip it instead of dereferencing an empty delegate.
+// If the AXTree rejects an update, it can keep a placeholder for a child that
+// was never sent, and that placeholder has no platform node delegate. A UI
+// Automation hit test that reaches its parent must skip it instead of
+// dereferencing an empty delegate.
 TEST(AccessibilityBridgeWindows, HitTestSyncSkipsChildWithoutDelegate) {
   auto engine = GetTestEngine();
   FlutterWindowsViewSpy view{
@@ -345,13 +345,13 @@ TEST(AccessibilityBridgeWindows, HitTestSyncSkipsChildWithoutDelegate) {
   bridge->AddFlutterSemanticsNodeUpdate(child);
   bridge->CommitUpdates();
 
-  // Node 2 is listed before node 1 but never sent, so the update is rejected.
-  std::vector<int32_t> invalid_children{2, 1};
-  root.child_count = invalid_children.size();
-  root.children_in_traversal_order = invalid_children.data();
-  root.children_in_hit_test_order = invalid_children.data();
-  bridge->AddFlutterSemanticsNodeUpdate(root);
-  bridge->CommitUpdates();
+  // Node 2 is listed before node 1 but never sent. The bridge would drop it, so
+  // send the update to the tree directly.
+  ui::AXNodeData invalid_root = bridge->GetRootAsAXNode()->data();
+  invalid_root.child_ids = {2, 1};
+  ui::AXTreeUpdate invalid_update;
+  invalid_update.nodes.push_back(invalid_root);
+  ASSERT_FALSE(bridge->GetTree()->Unserialize(invalid_update));
 
   ASSERT_NE(bridge->GetTree()->GetFromId(2), nullptr);
   ASSERT_TRUE(bridge->GetFlutterPlatformNodeDelegateFromID(2).expired());
