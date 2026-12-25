@@ -12,16 +12,18 @@ library, `flutter_windows.dll`, is built from it.
 | 190903 | Crash when an accessibility update names a node that has no parent | Open | We use a Flutter release that has it, or a different fix |
 | 197435 | Crash when an accessibility client asks for a child that was just removed | Merged 2026-12-03, not in a stable release | We use a Flutter release that has it |
 | 198220 | Crash in an accessibility hit test on a node that is only partly set up | Open | We use a Flutter release that has it, or a different fix |
+| none, written for this fork | Wrong or empty accessibility tree, and a possible crash later, after the engine rejects an update (for example with an open menu or tooltip) | Not sent | Flutter has its own fix |
 
-Each patch is one commit with its original author. One more commit adds the build
-(`.github/workflows/windows-engine.yml`) and removes the upstream workflows. See the changes in the
+Each patch is one commit; the upstream ones keep their original author. Other commits add the build
+(`.github/workflows/windows-engine.yml`), remove the upstream workflows and keep this text up to date. See the changes in the
 engine with `git diff 3.47.9 -- engine`.
 
 **How to check a file**
 
 GitHub Actions builds the files of each [release](https://github.com/MikeChongCan/flutter/releases)
-from the commit of its tag, and the release notes link to that run. Each build must have the same exports as the official library, pass the
-accessibility bridge tests and run a counter app.
+from the commit of its tag, and the release notes link to that run. Each build must have the same exports as
+the official library, pass the shared accessibility tests and run a counter app. The Windows-only
+accessibility tests run in the debug build.
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
