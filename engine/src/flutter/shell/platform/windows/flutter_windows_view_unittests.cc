@@ -418,6 +418,45 @@ TEST(FlutterWindowsViewTest, EnableSemantics) {
   EXPECT_TRUE(semantics_enabled);
 }
 
+TEST(FlutterWindowsViewTest, AccessibilityBridgeOutlivesSemanticsWindowHandler) {
+  std::weak_ptr<AccessibilityBridgeWindows> bridge;
+  bool handler_destroyed = false;
+  class LifetimeCheckingHandler : public NiceMock<MockWindowBindingHandler> {
+   public:
+    LifetimeCheckingHandler(std::weak_ptr<AccessibilityBridgeWindows>& bridge,
+                            bool& destroyed)
+        : bridge_(bridge), destroyed_(destroyed) {}
+
+    ~LifetimeCheckingHandler() override {
+      EXPECT_FALSE(bridge_.expired());
+      destroyed_ = true;
+    }
+
+   private:
+    std::weak_ptr<AccessibilityBridgeWindows>& bridge_;
+    bool& destroyed_;
+  };
+
+  std::unique_ptr<FlutterWindowsEngine> engine = GetTestEngine();
+  EngineModifier modifier(engine.get());
+  modifier.embedder_api().UpdateSemanticsEnabled =
+      [](FLUTTER_API_SYMBOL(FlutterEngine) engine, bool enabled) {
+        return kSuccess;
+      };
+
+  auto view = engine->CreateView(
+      std::make_unique<LifetimeCheckingHandler>(bridge, handler_destroyed),
+      /*is_sized_to_content=*/false, BoxConstraints());
+  view->OnUpdateSemanticsEnabled(true);
+  bridge = view->accessibility_bridge();
+  ASSERT_FALSE(bridge.expired());
+
+  engine->RemoveView(view->view_id());
+  view.reset();
+  EXPECT_TRUE(handler_destroyed);
+  EXPECT_TRUE(bridge.expired());
+}
+
 TEST(FlutterWindowsViewTest, AddSemanticsNodeUpdate) {
   std::unique_ptr<FlutterWindowsEngine> engine = GetTestEngine();
   EngineModifier modifier(engine.get());

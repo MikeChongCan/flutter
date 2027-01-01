@@ -57,7 +57,7 @@ jobs:
           git config --global core.longpaths true
           git init -q C:\e
           git -C C:\e remote add origin "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY.git"
-          git -C C:\e fetch -q --depth 1 origin $env:GITHUB_SHA
+          git -C C:\e fetch -q --depth 2 origin $env:GITHUB_SHA
           git -C C:\e checkout -q --detach FETCH_HEAD
 
       - name: Install depot_tools
@@ -167,6 +167,27 @@ jobs:
           $result = if ($LASTEXITCODE -eq 0) { 'passed' } else { "FAILED with code $LASTEXITCODE" }
           "- debug: semantics tests of the view $result" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           if ($LASTEXITCODE -ne 0) { Write-Output "::warning::Semantics tests of the view $result" }
+          exit 0
+
+      - name: Verify the lifetime test catches the previous destruction order
+        if: matrix.mode == 'debug' && github.ref_name == 'wip/windows-view-lifetime'
+        working-directory: C:\e\engine\src
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $out = "out\ci\host_$env:MODE"
+          $name = 'FlutterWindowsViewTest.AccessibilityBridgeOutlivesSemanticsWindowHandler'
+          & "$out\flutter_windows_unittests.exe" "--gtest_filter=$name" --gtest_output=xml:C:\fixed.xml
+          if ([int]([xml](Get-Content C:\fixed.xml)).testsuites.tests -ne 1) { throw 'Expected one lifetime test' }
+          # Only rebuild the test target. The packaged engine has already been uploaded.
+          git -C C:\e restore --source=HEAD~1 -- engine/src/flutter/shell/platform/windows/flutter_windows_view.h
+          ..\..\third_party\ninja\ninja.exe -C $out flutter/shell/platform/windows:flutter_windows_unittests
+          $PSNativeCommandUseErrorActionPreference = $false
+          & "$out\flutter_windows_unittests.exe" "--gtest_filter=$name" --gtest_output=xml:C:\previous.xml
+          if ($LASTEXITCODE -ne 1 -or !(Select-String -Quiet -Path C:\previous.xml -SimpleMatch 'bridge_.expired()')) {
+            throw 'Expected the old window to outlive its bridge'
+          }
+          Write-Output 'Confirmed the lifetime assertion fails with the previous header.'
           exit 0
 
   check:

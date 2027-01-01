@@ -486,9 +486,6 @@ class FlutterWindowsView : public WindowBindingHandlerDelegate {
   // Keeps track of pointer states in relation to the window.
   std::unordered_map<int32_t, std::unique_ptr<PointerState>> pointer_states_;
 
-  // Currently configured WindowBindingHandler for view.
-  std::unique_ptr<WindowBindingHandler> binding_handler_;
-
   // Protects resize_status_, resize_target_width_ and resize_target_height_.
   std::mutex resize_mutex_;
 
@@ -526,6 +523,10 @@ class FlutterWindowsView : public WindowBindingHandlerDelegate {
   // Callback invoked on the platform thread after the first frame is
   // presented. Set via |SetFirstFrameCallback| and cleared after invocation.
   fml::closure first_frame_callback_;
+
+  // Destroy the child window first. DestroyWindow can synchronously receive
+  // WM_GETOBJECT, which still needs the view and its accessibility bridge.
+  std::unique_ptr<WindowBindingHandler> binding_handler_;
 
   FML_DISALLOW_COPY_AND_ASSIGN(FlutterWindowsView);
 };
